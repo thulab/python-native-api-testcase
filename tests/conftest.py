@@ -6,13 +6,77 @@
 到 127.0.0.1。本地手工运行不设置这些环境变量时行为不变。
 """
 
+import inspect
 import os
+import re
 import sys
 
 import yaml
 
 _original_safe_load = yaml.safe_load
 _printed_endpoint = False
+
+# apache-iotdb 2.0.11 PyPI 发布包的部分查询方法用位置参数构造 SessionDataSet 时，
+# 把 session_id 和 statement_id 传反了（源码快照用关键字参数，没有这个问题）。
+# TimechoDB 2.0.13.x 的 fetchResultsV2 会校验 (statement_id, query_id) 属于当前
+# 会话，两个 id 不一致时多页查询返回 803 "The requested query does not belong
+# to the current session."。这里在进程内把已构造结果集的内部 id 校正回 Session
+# 自己的值；只包裹检测到缺陷的方法，正常客户端/execute_last_data_query 不受影响。
+_BROKEN_CLIENT_METHODS = (
+    "execute_query_statement",
+    "execute_statement",
+    "execute_raw_data_query",
+)
+
+
+def _patch_iotdb_client_session_ids() -> None:
+    try:
+        from iotdb.Session import Session
+    except ImportError:
+        return
+
+    broken = []
+    for name in _BROKEN_CLIENT_METHODS:
+        method = getattr(Session, name, None)
+        if method is None or getattr(method, "__plm_session_id_fixed__", False):
+            continue
+        try:
+            source = inspect.getsource(method)
+        except (OSError, TypeError):
+            continue
+        compact = re.sub(r"\s+", "", source)
+        # 缺陷顺序：query_id, session_id, client, statement_id
+        if "self.__session_id,self.__client,self.__statement_id," in compact:
+            broken.append(name)
+
+    for name in broken:
+        original = getattr(Session, name)
+
+        def wrapper(self, *args, __original=original, **kwargs):
+            dataset = __original(self, *args, **kwargs)
+            try:
+                rpc_dataset = dataset.iotdb_rpc_data_set
+                rpc_dataset._IoTDBRpcDataSet__session_id = self._Session__session_id
+                rpc_dataset._IoTDBRpcDataSet__statement_id = self._Session__statement_id
+            except AttributeError:
+                pass
+            return dataset
+
+        wrapper.__name__ = original.__name__
+        wrapper.__doc__ = original.__doc__
+        wrapper.__plm_session_id_fixed__ = True
+        setattr(Session, name, wrapper)
+
+    if broken:
+        print(
+            "[plm] 检测到 apache-iotdb 发布包 session/statement id 参数顺序缺陷"
+            f"（{', '.join(broken)}），已在进程内修正",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+_patch_iotdb_client_session_ids()
 
 
 def _env(name):
