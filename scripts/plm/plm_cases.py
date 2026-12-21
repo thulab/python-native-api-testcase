@@ -58,6 +58,20 @@ def lookup(case_id):
     return str(target)
 
 
+def source_file_of(target):
+    """把 pytest nodeId 的文件部分统一为仓库根相对路径（如 tests/table/xxx.py）。"""
+    node = str(target).split("::", 1)[0].strip().replace("\\", "/")
+    if not node:
+        return "tests"
+    if node.startswith("./"):
+        node = node[2:]
+    if (ROOT / node).is_file():
+        return node
+    if (ROOT / "tests" / node).is_file():
+        return "tests/" + node
+    return node if node.startswith("tests/") else "tests/" + node
+
+
 def cmd_list(args):
     data = load_map()
     seen = set()
@@ -76,7 +90,7 @@ def cmd_list(args):
                 "caseId": case_id,
                 "automationType": args.automation_type,
                 "nodeId": target,
-                "sourceFile": target.split("::", 1)[0],
+                "sourceFile": source_file_of(target),
                 "description": "",
             }
         )
