@@ -1,4 +1,5 @@
 from datetime import date
+import time
 import pytest
 import yaml
 from iotdb.Session import Session
@@ -73,6 +74,43 @@ def fixture_():
 
     except Exception as e:
         assert False, "There is an error:" + str(e)
+
+
+def _has_pending_timeseries_deletion(session):
+    """查询异步删除进度；已完成的任务会保留在列表里，只统计非终态。旧版本不支持该语句返回 None。"""
+    try:
+        with session.execute_query_statement("show delete timeseries progress") as ds:
+            while ds.has_next():
+                fields = ds.next().get_fields()
+                state = str(fields[3]) if len(fields) > 3 else ""
+                if state not in ("SUCCESS", "FAILED", "ROLLEDBACK"):
+                    return True
+        return False
+    except Exception:
+        return None
+
+
+def wait_for_timeseries_deleted(session, paths, timeout_s=60):
+    """2.0.14+ 默认异步删除时间序列：轮询直到指定序列都不存在（旧版本同步删除时立即满足）。"""
+    deadline = time.time() + timeout_s
+    pending = list(paths)
+    last_error = None
+    while time.time() < deadline:
+        deletion_pending = _has_pending_timeseries_deletion(session)
+        still_exists = []
+        for path in pending:
+            try:
+                if session.check_time_series_exists(path):
+                    still_exists.append(path)
+            except Exception as exc:  # 删除进行中可能返回瞬时错误，继续等待
+                last_error = exc
+                still_exists.append(path)
+        pending = still_exists
+        if not pending and not deletion_pending:
+            return
+        time.sleep(0.2)
+    assert not pending, f"等待异步删除时间序列超时: {pending}; last_error={last_error}"
+    assert deletion_pending is False, "等待异步删除任务完成超时"
 
 # 1、测试创建非对齐时间序列：create_time_series
 @pytest.mark.usefixtures('fixture_')
@@ -182,8 +220,10 @@ def test_delete_timeseries1():
         ts_path_lst_, data_type_lst_, encoding_lst_, compressor_lst_
     )
     session.delete_time_series(ts_path_lst_)
+    wait_for_timeseries_deleted(session, ts_path_lst_)
     session.create_aligned_time_series(device_name_, measurements_, data_type_lst_, encoding_lst_, compressor_lst_)
     session.delete_time_series(ts_path_lst_)
+    wait_for_timeseries_deleted(session, ts_path_lst_)
 
 # 5、测试检查时间序列是否存在：check_time_series_exists
 @pytest.mark.usefixtures('fixture_')
